@@ -2290,20 +2290,22 @@ def render_updates() -> None:
     packaged = sys.platform == "win32" and getattr(sys, "frozen", False)
     release, checked = latest_release()
     with st.container(horizontal=True, vertical_alignment="center"):
-        st.caption(f"Version {VERSION}")
-        if release:
-            st.badge(f"{release.tag} available", icon=":material/upgrade:")
+        st.caption(f"Version {VERSION}", width="content")
+        check_clicked = st.button(
+            "Check for updates", on_click=latest_release.clear, icon=":material/refresh:", size="small",
+        )
         with st.popover("Changelog", icon=":material/history:", size="small"):
             if release:
                 st.markdown(f"**Available update · {release.tag}**")
                 st.text(release.notes)
             st.markdown(Path(__file__).with_name("CHANGELOG.md").read_text(encoding="utf-8"))
             st.link_button("All releases on GitHub", RELEASES)
-            if checked and not release:
-                st.caption("You're up to date.")
-            elif not checked:
-                st.caption("Couldn’t check GitHub. Try again when you’re online.")
-            st.button("Check for updates", on_click=latest_release.clear, icon=":material/refresh:")
+        if release:
+            st.badge(f"{release.tag} available", icon=":material/upgrade:")
+        elif not checked:
+            st.caption("Couldn’t check GitHub. Try again when you’re online.", width="content")
+        elif check_clicked:
+            st.caption("You're up to date.", width="content")
         if release and not packaged:
             st.link_button(f"Download {release.tag}", f"{RELEASES}/tag/{release.tag}")
         update = release and packaged and st.button(

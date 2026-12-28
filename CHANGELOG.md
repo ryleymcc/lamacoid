@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.2
+
+- Move Check for updates to the top of the app beside the version and Changelog.
+- Show the result of a manual update check in the same row.
+
 ## v1.1.1
 
 - Show a download progress bar with percentage and megabytes, followed by verification and restart status. This appears on updates started from v1.1.1 or later.
