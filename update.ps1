@@ -13,7 +13,15 @@ try {
     if ($app -and -not $app.WaitForExit(60000)) {
         throw 'The current app is still running. Close other instances and retry.'
     }
-    if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ne $env:LAMACOID_HASH) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $stream = [IO.File]::OpenRead($staged)
+    try {
+        $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+    if ($digest -ne $env:LAMACOID_HASH) {
         throw 'The staged file failed verification.'
     }
 
