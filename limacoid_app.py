@@ -13,7 +13,7 @@ import tempfile
 import zipfile
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from xml.sax.saxutils import escape
 
 import numpy as np
@@ -27,6 +27,7 @@ from build123d import (
     Circle,
     Compound,
     Location,
+    Locations,
     Plane,
     Rectangle,
     RectangleRounded,
@@ -437,6 +438,37 @@ def _compute_tag_dimensions(
     return max(w, 10.0), max(h, 10.0)
 
 
+class MountingHoles(NamedTuple):
+    count: int
+    diameter: float
+    from_edge: bool
+    horizontal: float
+    vertical: float = 0.0
+
+    def centers(self, width: float, height: float) -> list[tuple[float, float]]:
+        """Resolve the symmetric pattern on this sign after batch sizing."""
+        x = width / 2 - self.horizontal if self.from_edge else self.horizontal / 2
+        y = 0.0
+        if self.count == 4:
+            y = height / 2 - self.vertical if self.from_edge else self.vertical / 2
+        if self.count not in (2, 4) or self.diameter <= 0:
+            raise ValueError("Choose two or four holes and a positive diameter.")
+        if 2 * x <= self.diameter or (self.count == 4 and 2 * y <= self.diameter):
+            raise ValueError("Holes overlap. Increase center spacing, decrease edge distances, or use smaller holes.")
+        rows = (-y, y) if self.count == 4 else (0.0,)
+        return [(column, row) for row in rows for column in (-x, x)]
+
+
+def sign_edge_radii(
+    width: float, height: float, roundness: float, thickness: float, bevel: float,
+) -> tuple[float, float]:
+    corner = min(width, height) * 0.49 * max(0.0, min(1.0, roundness))
+    inset = min(bevel, thickness * 0.45)
+    if corner > 1e-4:
+        inset = min(inset, corner * 0.9)
+    return corner, inset if inset > 0.05 else 0.0
+
+
 def _build_single_tag(
     text_sketch: Any,
     txt_h: float,
@@ -455,9 +487,10 @@ def _build_single_tag(
     braille_dot_diameter: float = 1.5,
     braille_dot_height: float = 0.7,
     braille_gap: float = 4.5,
+    mounting: MountingHoles | None = None,
+    label: str = "",
 ) -> tuple[bytes, bytes | None]:
-    # Roundness: 0.0 = sharp 90° Rectangle, 1.0 = full stadium/pill
-    corner_r = min(w, h) * 0.49 * max(0.0, min(1.0, roundness))
+    corner_r, safe_r = sign_edge_radii(w, h, roundness, base_thickness, bevel_radius if use_bevel else 0)
 
     # Position printed text and Braille cleanly when Braille is enabled
     text_y_offset = 0.0
@@ -479,6 +512,18 @@ def _build_single_tag(
         else text_sketch
     )
 
+    centers = mounting.centers(w, h) if mounting else []
+    if mounting:
+        # Distance from a hole center to the rounded rectangle's outer boundary.
+        x, y = centers[-1]
+        dx = x - (w / 2 - corner_r)
+        dy = y - (h / 2 - corner_r)
+        clearance = corner_r - math.hypot(max(dx, 0), max(dy, 0)) - min(max(dx, dy), 0)
+        if clearance <= mounting.diameter / 2 + safe_r:
+            raise ValueError(f"Holes reach the edge or bevel on '{label}'. Move them inward or reduce the diameter, rounding, or bevel.")
+        if any(placed_text.distance_to((x, y, 0)) <= mounting.diameter / 2 for x, y in centers):
+            raise ValueError(f"A hole touches the lettering on '{label}'. Move the holes outward or reduce the font size.")
+
     with BuildPart() as base_part:
         with BuildSketch(Plane.XY):
             if corner_r <= 1e-4:
@@ -488,24 +533,27 @@ def _build_single_tag(
         extrude(amount=base_thickness)
 
         # Apply bevel / fillet to top edges (works for both sharp and rounded corners)
-        if use_bevel and bevel_radius > 0:
-            max_r = base_thickness * 0.45
-            if corner_r > 1e-4:
-                max_r = min(max_r, corner_r * 0.9)
-            safe_r = min(bevel_radius, max_r)
-            if safe_r > 0.05:
-                try:
-                    top_edges = [
-                        e
-                        for e in base_part.edges()
-                        if abs(e.center().Z - base_thickness) < 1e-3
-                    ]
-                    if top_edges:
-                        fillet(top_edges, radius=safe_r)
-                except Exception:
-                    pass
+        if safe_r > 0.05:
+            try:
+                top_edges = [
+                    e
+                    for e in base_part.edges()
+                    if abs(e.center().Z - base_thickness) < 1e-3
+                ]
+                if top_edges:
+                    fillet(top_edges, radius=safe_r)
+            except Exception:
+                pass
 
     final_base = base_part.part
+    if mounting:
+        # Drill before splitting a layered sign so both colors have through-holes.
+        with BuildPart() as drills:
+            with BuildSketch(Plane.XY.offset(-0.2)):
+                with Locations(*centers):
+                    Circle(mounting.diameter / 2)
+            extrude(amount=base_thickness + 0.4)
+        final_base = final_base - drills.part
     final_text = None
 
     if text_style == STYLE_EMBOSSED:
@@ -584,6 +632,11 @@ def _build_single_tag(
             dot_height=braille_dot_height,
         )
         if braille_comp is not None:
+            if mounting and any(
+                braille_comp.distance_to((x, y, base_thickness)) <= mounting.diameter / 2
+                for x, y in centers
+            ):
+                raise ValueError(f"A hole touches a Braille dot on '{label}'. Move the holes or increase the sign margins.")
             if final_text is None:
                 final_text = braille_comp
             else:
@@ -625,6 +678,7 @@ def generate_plate_items(
     braille_gap: float = 4.5,
     text_align: str = "Center",
     line_spacing: float = 1.25,
+    mounting: MountingHoles | None = None,
 ) -> dict[str, Any]:
     """Generate all lamacoid STL meshes and their grid layout on a single build plate."""
     sketches: list[tuple[str, Any, float, float, list[tuple[int, ...]]]] = []
@@ -674,13 +728,7 @@ def generate_plate_items(
         content_h = th + (braille_gap + br_h if (add_braille and br_cells) else 0.0)
 
         # Compute actual bevel inset so we can flag text spilling onto the bevel
-        corner_r = min(w, h) * 0.49 * max(0.0, min(1.0, roundness))
-        bevel_inset = 0.0
-        if use_bevel and bevel_radius > 0:
-            max_r = base_thickness * 0.45
-            if corner_r > 1e-4:
-                max_r = min(max_r, corner_r * 0.9)
-            bevel_inset = min(bevel_radius, max_r)
+        _, bevel_inset = sign_edge_radii(w, h, roundness, base_thickness, bevel_radius if use_bevel else 0)
 
         if content_w > w + 0.05 or content_h > h + 0.05:
             overflow_issues.append(
@@ -730,6 +778,8 @@ def generate_plate_items(
             braille_dot_diameter=braille_dot_diameter,
             braille_dot_height=braille_dot_height,
             braille_gap=braille_gap,
+            mounting=mounting,
+            label=label,
         )
         items.append(
             {
@@ -1944,6 +1994,11 @@ _APP_DIR = (
 TEMPLATES_PATH = _APP_DIR / "lamacoid_templates.json"
 
 SIGNAGE_DIM_KEYS: dict[str, str] = {
+    "mount_diameter_mm": "sg_mount_diameter",
+    "mount_edge_x_mm": "sg_mount_edge_x",
+    "mount_edge_y_mm": "sg_mount_edge_y",
+    "mount_pitch_x_mm": "sg_mount_pitch_x",
+    "mount_pitch_y_mm": "sg_mount_pitch_y",
     "font_size_mm": "font_size",
     "braille_dot_diameter_mm": "br_dia",
     "braille_dot_height_mm": "br_h",
@@ -1995,6 +2050,17 @@ def save_templates_store(store: dict[str, Any]) -> None:
     TEMPLATES_PATH.write_text(json.dumps(store, indent=2), encoding="utf-8")
 
 
+def convert_display_units() -> None:
+    """Keep sign dimensions and hole locations together when changing units."""
+    to_inches = st.session_state["global_units"] == UNIT_SYSTEMS["in"]
+    old, new = ("mm", "in") if to_inches else ("in", "mm")
+    scale = 1.0 / MM_PER_INCH if to_inches else MM_PER_INCH
+    for widget in (*SIGNAGE_DIM_KEYS.values(), *VALVE_DIM_KEYS.values()):
+        previous = st.session_state.get(f"{widget}_{old}")
+        if previous is not None:
+            st.session_state[f"{widget}_{new}"] = previous * scale
+
+
 def apply_template_to_session(kind: str, tpl: dict[str, Any]) -> None:
     """Restore the display units and convert saved millimeter dimensions for the widgets."""
     saved_units = tpl.get("units")
@@ -2008,10 +2074,14 @@ def apply_template_to_session(kind: str, tpl: dict[str, Any]) -> None:
     for tpl_key, widget_base in dim_map.items():
         if tpl_key in tpl and tpl[tpl_key] is not None:
             val_mm = float(tpl[tpl_key])
-            val_u = round(val_mm / u_scale, 3 if u_label == "in" else 1)
+            val_u = val_mm / u_scale
+            if not tpl_key.startswith("mount_"):
+                val_u = round(val_u, 3 if u_label == "in" else 1)
             st.session_state[f"{widget_base}_{u_label}"] = val_u
 
     non_dim = tpl.get("values", {})
+    if kind == "signage" and "sg_mount_count" not in non_dim:
+        st.session_state["sg_mount_count"] = "None"
     for w_key, w_val in non_dim.items():
         st.session_state[w_key] = w_val
 
@@ -2224,6 +2294,7 @@ unit_system = units_slot.segmented_control(
     "Units",
     list(UNIT_SYSTEMS.values()),
     key="global_units",
+    on_change=convert_display_units,
     required=True,
     help="Switch displayed inputs and measurements between millimeters (mm) and inches (in). Exported .3mf files are always accurately scaled in mm for slicers.",
 )
@@ -2531,6 +2602,70 @@ def render_batch_labels(key: str, *, pasted: bool, valve: bool = False) -> list[
     return labels
 
 
+def mount_dimension(label: str, field: str, default_mm: float) -> float:
+    key = f"sg_mount_{field}_{u_label}"
+    digits = 3 if is_imperial else 2
+    st.session_state.setdefault(key, round(default_mm / u_scale, digits))
+    value = st.number_input(
+        f"{label} ({u_label})",
+        key=key,
+        min_value=0.001 if is_imperial else 0.01,
+        step=0.005 if is_imperial else 0.1,
+        format=f"%.{digits}f",
+        persist_state="session",
+    )
+    return to_mm(value)
+
+
+def convert_mount_reference() -> None:
+    """Switch between offsets and spacing using the first sign's actual dimensions."""
+    size = st.session_state.get("sg_reference_size")
+    if not size:
+        return
+    from_edge = st.session_state["sg_mount_reference"] == "Edge to center"
+    source, target = ("pitch", "edge") if from_edge else ("edge", "pitch")
+    for axis, span in zip(("x", "y"), size):
+        previous = st.session_state.get(f"sg_mount_{source}_{axis}_{u_label}")
+        if previous is None:
+            continue
+        length = span / u_scale
+        value = (length - previous) / 2 if from_edge else length - 2 * previous
+        if value >= (0.001 if is_imperial else 0.01):
+            st.session_state[f"sg_mount_{target}_{axis}_{u_label}"] = value
+
+
+def render_mounting_holes() -> MountingHoles | None:
+    pattern = st.segmented_control(
+        "Mounting holes", ["None", "2 holes", "4 holes"],
+        key="sg_mount_count", required=True, persist_state="session",
+        help="Two holes sit halfway up the left and right edges. Four form a centered rectangle.",
+    )
+    if pattern == "None":
+        return None
+
+    count = 4 if pattern == "4 holes" else 2
+    reference = st.segmented_control(
+        "Measure from", ["Edge to center", "Center to center"],
+        key="sg_mount_reference", required=True, persist_state="session",
+        on_change=convert_mount_reference,
+        help="For a batch with mixed sizes, switching measurements uses the first sign as the reference.",
+    )
+    from_edge = reference == "Edge to center"
+    width, height = st.session_state.get("sg_reference_size", (80.0, 30.0))
+    vertical = 0.0
+    with st.grid("auto", min_column_width=165):
+        diameter = mount_dimension("Hole diameter", "diameter", 3.2)
+        if from_edge:
+            horizontal = mount_dimension("Left and right edges", "edge_x", 5.0)
+            if count == 4:
+                vertical = mount_dimension("Top and bottom edges", "edge_y", 5.0)
+        else:
+            horizontal = mount_dimension("Horizontal spacing", "pitch_x", max(width - 10, width / 2))
+            if count == 4:
+                vertical = mount_dimension("Vertical spacing", "pitch_y", max(height - 10, height / 2))
+    return MountingHoles(count, diameter, from_edge, horizontal, vertical)
+
+
 def render_plate_fit(plate_data: dict[str, Any]) -> None:
     plate_size = f"{fmt_dim(plate_data['plate_w'])} × {fmt_dim(plate_data['plate_h'])} {u_label}"
     if plate_data["fits_plate"]:
@@ -2624,6 +2759,8 @@ if tab_signage.open:
                 "sg_add_braille": False,
                 "sg_br_pos": "Below text",
                 "sg_sizing_mode": "Auto (text + margins)",
+                "sg_mount_count": "None",
+                "sg_mount_reference": "Edge to center",
                 "sg_uniform_size": True,
                 "sg_style": STYLE_EMBOSSED,
                 "sg_deboss_inlay": True,
@@ -2808,6 +2945,8 @@ if tab_signage.open:
                     help="Keeps every sign in the batch the same outer size.",
                 )
 
+            mounting = render_mounting_holes()
+
             st.subheader("3. Thickness, text style, and shape")
             text_style = st.segmented_control(
                 "Text style",
@@ -2985,6 +3124,7 @@ if tab_signage.open:
                     "sg_add_braille": add_braille,
                     "sg_br_pos": braille_position,
                     "sg_sizing_mode": sizing_mode,
+                    "sg_mount_count": st.session_state["sg_mount_count"],
                     "sg_uniform_size": uniform_size,
                     "sg_style": text_style,
                     "sg_deboss_inlay": deboss_inlay,
@@ -2997,6 +3137,13 @@ if tab_signage.open:
                     "sg_text_color": text_color,
                 },
             }
+            if mounting:
+                sg_snapshot["values"]["sg_mount_reference"] = st.session_state["sg_mount_reference"]
+                sg_snapshot["mount_diameter_mm"] = mounting.diameter
+                field = "edge" if mounting.from_edge else "pitch"
+                sg_snapshot[f"mount_{field}_x_mm"] = mounting.horizontal
+                if mounting.count == 4:
+                    sg_snapshot[f"mount_{field}_y_mm"] = mounting.vertical
             with sg_tpl_slot:
                 render_template_expander("signage", sg_snapshot)
         with col_preview:
@@ -3043,6 +3190,7 @@ if tab_signage.open:
                             braille_gap=braille_gap,
                             text_align=text_align or "Center",
                             line_spacing=line_spacing,
+                            mounting=mounting,
                         )
                     except Exception as exc:
                         st.error(f"Could not generate 3D geometry: {exc}", title="Generation error")
@@ -3050,6 +3198,7 @@ if tab_signage.open:
 
                 if plate_data is not None:
                     items = plate_data["items"]
+                    st.session_state["sg_reference_size"] = (items[0]["w"], items[0]["h"])
                     total_w = plate_data["total_w"]
                     total_h = plate_data["total_h"]
                     total_z = plate_data["total_z"]
@@ -3069,6 +3218,18 @@ if tab_signage.open:
                         height=440,
                         alt="Interactive 3D preview of the generated lamacoid models",
                     )
+
+                    if mounting:
+                        x, y = mounting.centers(items[0]["w"], items[0]["h"])[-1]
+                        digits = 3 if is_imperial else 2
+                        pitch = f"{2 * x / u_scale:.{digits}f}"
+                        if mounting.count == 4:
+                            pitch += f" × {2 * y / u_scale:.{digits}f}"
+                        scope = "First sign · " if signage_batch and not uniform_size else ""
+                        st.caption(
+                            f"{scope}{mounting.count} holes · Ø {mounting.diameter / u_scale:.{digits}f} {u_label}"
+                            f" · {pitch} {u_label} center to center"
+                        )
 
                     m_c1, m_c2, m_c3 = st.columns(3)
                     with m_c1:
