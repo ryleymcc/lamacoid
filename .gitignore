@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+build/
+dist/
+lamacoid_templates.json
+.streamlit/secrets.toml
