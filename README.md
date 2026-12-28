@@ -6,7 +6,7 @@ Create 3MF signs and round valve tags on Windows. Preview single labels, numbere
 
 Download [LamacoidGenerator.exe](https://github.com/ryleymcc/lamacoid/releases/latest/download/LamacoidGenerator.exe) to a writable folder and launch it. Keep the console open while using the browser window. Close the console to stop the app.
 
-The app displays its version and checks GitHub on startup and hourly. Open **Changelog** to review changes or check again. Save any settings you want to keep before clicking **Update**. The Windows app verifies the download against GitHub’s SHA-256 digest, replaces its EXE, and restarts. Saved templates live in `lamacoid_templates.json` alongside the EXE.
+The app displays its version and checks GitHub on startup and hourly. Open **Changelog** to review changes or check again. Save any settings you want to keep before clicking **Update**. The progress bar shows the percentage and megabytes downloaded. The Windows app verifies the download against GitHub’s SHA-256 digest, replaces its EXE, and restarts. Saved templates live in `lamacoid_templates.json` alongside the EXE.
 
 ## Development and releases
 

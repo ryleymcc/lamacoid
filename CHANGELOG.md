@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.1.1
+
+- Show a download progress bar with percentage and megabytes, followed by verification and restart status. This appears on updates started from v1.1.1 or later.
+- Compress 3D previews to prevent message size errors without changing the exported 3MF.
+- Preview one item at a time when a batch is too large for the browser. The export still includes the full batch.
+
 ## v1.1.0
 
 - Add two vertically centered mounting holes or four corner holes to signs.

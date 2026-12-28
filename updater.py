@@ -12,10 +12,11 @@ import sys
 import tempfile
 import threading
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 REPOSITORY = "ryleymcc/lamacoid"
 RELEASES = f"https://github.com/{REPOSITORY}/releases"
 LATEST_API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
@@ -63,7 +64,9 @@ def check_for_update() -> Release | None:
         return parse_release(json.load(response))
 
 
-def download_verified(release: Release, directory: Path) -> Path:
+def download_verified(
+    release: Release, directory: Path, on_progress: Callable[[int], None] | None = None,
+) -> Path:
     with tempfile.NamedTemporaryFile(dir=directory, prefix=".lamacoid-", suffix=".tmp", delete=False) as file:
         path = Path(file.name)
     try:
@@ -74,15 +77,22 @@ def download_verified(release: Release, directory: Path) -> Path:
                     raise ValueError("The download exceeds its expected size.")
                 output.write(chunk)
                 digest.update(chunk)
+                if on_progress is not None:
+                    on_progress(output.tell())
             if output.tell() != release.size or digest.hexdigest() != release.digest:
                 raise ValueError("The download failed verification. Please retry.")
         return path
-    except Exception:
+    except BaseException:
+        # Streamlit may interrupt progress callbacks with a rerun or stop.
         path.unlink(missing_ok=True)
         raise
 
 
-def install_update(release: Release) -> None:
+def install_update(
+    release: Release,
+    on_progress: Callable[[int], None] | None = None,
+    on_verified: Callable[[], None] | None = None,
+) -> None:
     """Start an independent helper, then request a graceful Streamlit shutdown."""
     if sys.platform != "win32" or not getattr(sys, "frozen", False):
         raise RuntimeError("Automatic installation requires the Windows EXE.")
@@ -93,7 +103,9 @@ def install_update(release: Release) -> None:
         target = Path(sys.executable)
         script = Path(__file__).with_name("update.ps1").read_text(encoding="utf-8")
         powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        staged = download_verified(release, target.parent)
+        staged = download_verified(release, target.parent, on_progress)
+        if on_verified is not None:
+            on_verified()
         env = dict(os.environ, LAMACOID_TARGET=str(target), LAMACOID_STAGED=str(staged),
                    LAMACOID_HASH=release.digest, LAMACOID_PID=str(os.getpid()),
                    PYINSTALLER_RESET_ENVIRONMENT="1")
@@ -102,7 +114,7 @@ def install_update(release: Release) -> None:
             [str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
             cwd=target.parent, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
         )
-    except Exception:
+    except BaseException:
         _install_lock.release()
         if staged is not None:
             staged.unlink(missing_ok=True)

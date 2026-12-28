@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+import zlib
 from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -19,6 +20,7 @@ from xml.sax.saxutils import escape
 import numpy as np
 import streamlit as st
 import trimesh
+from trimesh.exchange.stl import load_stl
 from updater import RELEASES, VERSION, Release, check_for_update, install_update
 from build123d import (
     Align,
@@ -1007,35 +1009,44 @@ def create_bambu_3mf(
 # ---------------------------------------------------------
 # Helper: Self-Contained WebGL 3D Browser Preview
 # ---------------------------------------------------------
-def _stl_to_flat_pos_norm_b64(stl_items: list[tuple[bytes, float, float]]) -> tuple[str, int]:
-    """
-    Combine multiple (stl_bytes, tx, ty) meshes into a single interleaved
-    Float32Array [x, y, z, nx, ny, nz, ...] base64 string with flat face normals.
-    """
-    chunks: list[np.ndarray] = []
-    for stl_bytes, tx, ty in stl_items:
-        mesh = trimesh.load(io.BytesIO(stl_bytes), file_type="stl")
-        if len(mesh.faces) == 0:
-            continue
-        tris = mesh.triangles.astype(np.float32).copy()  # (F, 3, 3)
-        tris[:, :, 0] += float(tx)
-        tris[:, :, 1] += float(ty)
-        # Recompute crisp face normals directly from triangles
-        e1 = tris[:, 1, :] - tris[:, 0, :]
-        e2 = tris[:, 2, :] - tris[:, 0, :]
-        normals = np.cross(e1, e2)
-        lens = np.linalg.norm(normals, axis=1, keepdims=True)
-        lens = np.where(lens < 1e-12, 1.0, lens)
-        normals = (normals / lens).astype(np.float32)
-        normals_rep = np.repeat(normals[:, None, :], 3, axis=1)  # (F, 3, 3)
-        interleaved = np.concatenate([tris, normals_rep], axis=2).reshape(-1)
-        chunks.append(interleaved)
+class PreviewTooLarge(Exception):
+    """The interactive preview would exceed the browser's memory or message budget."""
 
-    if not chunks:
+
+def _stl_to_flat_pos_norm_b64(
+    stl_items: list[tuple[bytes, float, float]], budget: int,
+) -> tuple[str, int]:
+    """Stream flat-shaded float32 vertices into a lossless DEFLATE stream."""
+    compressor = zlib.compressobj(level=3)
+    compressed = bytearray()
+    vertex_count = 0
+    for stl_bytes, tx, ty in stl_items:
+        # Our binary STLs store three consecutive vertices per triangle.
+        # Skip topology processing and keep only one part in memory at a time.
+        vertices = load_stl(io.BytesIO(stl_bytes)).get("vertices")
+        if vertices is None:
+            continue
+        vertex_count += len(vertices)
+        triangles = vertices.reshape(-1, 3, 3)
+        for start in range(0, len(triangles), 65536):
+            tris = triangles[start:start + 65536]
+            normals = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+            normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+            data = np.empty((len(tris), 3, 6), dtype="<f4")
+            data[:, :, :3] = tris
+            data[:, :, 0] += tx
+            data[:, :, 1] += ty
+            data[:, :, 3:] = normals[:, None, :]
+            compressed.extend(compressor.compress(data))
+            if len(compressed) * 4 > budget * 3:
+                raise PreviewTooLarge
+
+    if not vertex_count:
         return "", 0
-    arr = np.concatenate(chunks)
-    vertex_count = arr.shape[0] // 6
-    return base64.b64encode(arr.tobytes()).decode("ascii"), int(vertex_count)
+    compressed.extend(compressor.flush())
+    if 4 * ((len(compressed) + 2) // 3) > budget:
+        raise PreviewTooLarge
+    return base64.b64encode(compressed).decode("ascii"), vertex_count
 
 
 def build_webgl_preview_html(
@@ -1053,8 +1064,13 @@ def build_webgl_preview_html(
         (it["text_stl"], it["tx"], it["ty"]) for it in items if it["text_stl"] is not None
     ]
 
-    base_b64, base_vcount = _stl_to_flat_pos_norm_b64(base_pairs)
-    text_b64, text_vcount = _stl_to_flat_pos_norm_b64(text_pairs)
+    # A binary STL uses 50 bytes per face, expanding to 72 bytes in WebGL.
+    # Bound decoded buffers as well as the combined iframe message.
+    if sum(len(part) for part, _, _ in base_pairs + text_pairs) > 175 * 1024**2:
+        raise PreviewTooLarge
+    budget = min(96 * 1024**2, st.get_option("server.maxMessageSize") * 1024**2 // 2)
+    base_b64, base_vcount = _stl_to_flat_pos_norm_b64(base_pairs, budget)
+    text_b64, text_vcount = _stl_to_flat_pos_norm_b64(text_pairs, budget - len(base_b64))
 
     # Frame camera comfortably around either the build plate or the models
     if show_plate:
@@ -1118,7 +1134,7 @@ def build_webgl_preview_html(
   <div class="hint">Drag to rotate · Shift/Right-drag to pan · Scroll to zoom</div>
 </div>
 <script>
-(function() {{
+(async function() {{
   const canvas = document.getElementById('glcanvas');
   const gl = canvas.getContext('webgl', {{ antialias: true, alpha: false }});
   if (!gl) {{
@@ -1137,12 +1153,12 @@ def build_webgl_preview_html(
   const plateH = {plate_h:.3f};
   const defaultDist = {default_dist:.3f};
 
-  function b64ToFloat32(b64) {{
-    if (!b64) return new Float32Array(0);
+  async function decodeBuffer(b64) {{
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new Float32Array(bytes.buffer);
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
+    return createBuffer(new Float32Array(await new Response(stream).arrayBuffer()));
   }}
 
   const vsMesh = `
@@ -1212,8 +1228,8 @@ def build_webgl_preview_html(
     return buf;
   }}
 
-  const baseBuf = baseCount > 0 ? createBuffer(b64ToFloat32(baseB64)) : null;
-  const textBuf = textCount > 0 ? createBuffer(b64ToFloat32(textB64)) : null;
+  const baseBuf = baseCount > 0 ? await decodeBuffer(baseB64) : null;
+  const textBuf = textCount > 0 ? await decodeBuffer(textB64) : null;
 
   // Build plate grid lines
   const gridVerts = [];
@@ -1425,10 +1441,45 @@ def build_webgl_preview_html(
 
   window.addEventListener('resize', render);
   render();
-}})();
+}})().catch(error => {{
+  console.error(error);
+  document.body.textContent = 'Preview unavailable. Try a current browser or a smaller batch. You can still export the 3MF.';
+}});
 </script>
 </body>
 </html>"""
+
+
+def render_plate_preview(
+    plate: dict[str, Any], base_color: str, text_color: str, show_plate: bool, *, key: str,
+) -> None:
+    items = plate["items"]
+
+    def preview(parts: list[dict[str, Any]], width: float, height: float) -> str:
+        return build_webgl_preview_html(
+            parts, base_color, text_color, plate["plate_w"], plate["plate_h"],
+            width, height, show_plate,
+        )
+
+    try:
+        html = preview(items, plate["total_w"], plate["total_h"])
+    except PreviewTooLarge:
+        html = None
+        if len(items) > 1:
+            st.info("This batch is too large to preview all at once. The 3MF still includes every item.")
+            index = st.selectbox(
+                "Preview one item", range(len(items)), key=f"{key}_preview_index",
+                format_func=lambda i: f"{i + 1} · {items[i]['label']}",
+            )
+            item = items[index or 0]
+            try:
+                html = preview([dict(item, tx=0, ty=0)], item["w"], item["h"])
+            except PreviewTooLarge:
+                pass
+    if html is None:
+        st.info("This model is too large for the interactive preview. You can still export the 3MF.")
+    else:
+        st.iframe(html, height=440, alt="Interactive 3D preview of the generated models")
 
 
 # ---------------------------------------------------------
@@ -2260,12 +2311,29 @@ def render_updates() -> None:
             help="Downloads and verifies the EXE, then restarts the app. Save your settings first.",
         )
     if release and update:
-        with st.spinner("Downloading and verifying the update. The app will restart…"):
-            try:
-                install_update(release)
-            except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
-                st.error(f"Update failed. {exc}")
-                st.link_button("Get the release on GitHub", f"{RELEASES}/tag/{release.tag}")
+        bar = st.progress(0, text=f"Connecting to GitHub for {release.tag}…")
+        total = release.size
+        tag = release.tag
+
+        def show_download(received: int) -> None:
+            percent = received * 100 // total
+            if received == total:
+                bar.progress(100, text=f"Download complete. Verifying {tag}…")
+            else:
+                bar.progress(percent, text=(
+                    f"Downloading {tag} · {percent}% · "
+                    f"{received / 1_000_000:.1f} of {total / 1_000_000:.1f} MB"
+                ))
+
+        def show_verified() -> None:
+            bar.progress(100, text=f"{tag} verified. Restarting Lamacoid…")
+
+        try:
+            install_update(release, on_progress=show_download, on_verified=show_verified)
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
+            bar.empty()
+            st.error(f"Update failed. {exc}")
+            st.link_button("Get the release on GitHub", f"{RELEASES}/tag/{release.tag}")
 
 
 # ---------------------------------------------------------
@@ -3203,21 +3271,7 @@ if tab_signage.open:
                     total_h = plate_data["total_h"]
                     total_z = plate_data["total_z"]
 
-                    preview_html = build_webgl_preview_html(
-                        items=items,
-                        base_hex=base_color,
-                        text_hex=text_color,
-                        plate_w=float(plate_w),
-                        plate_h=float(plate_h),
-                        total_w=total_w,
-                        total_h=total_h,
-                        show_plate=show_plate,
-                    )
-                    st.iframe(
-                        preview_html,
-                        height=440,
-                        alt="Interactive 3D preview of the generated lamacoid models",
-                    )
+                    render_plate_preview(plate_data, base_color, text_color, show_plate, key="sg")
 
                     if mounting:
                         x, y = mounting.centers(items[0]["w"], items[0]["h"])[-1]
@@ -3634,21 +3688,7 @@ if tab_valve.open:
                 vt_total_h = vt_data["total_h"]
                 vt_total_z = vt_data["total_z"]
 
-                vt_html = build_webgl_preview_html(
-                    items=vt_items,
-                    base_hex=vt_base_color,
-                    text_hex=vt_text_color,
-                    plate_w=float(vt_plate_w),
-                    plate_h=float(vt_plate_h),
-                    total_w=vt_total_w,
-                    total_h=vt_total_h,
-                    show_plate=vt_show_plate,
-                )
-                st.iframe(
-                    vt_html,
-                    height=440,
-                    alt="Interactive 3D preview of the generated round valve tags",
-                )
+                render_plate_preview(vt_data, vt_base_color, vt_text_color, vt_show_plate, key="vt")
 
                 vm1, vm2, vm3 = st.columns(3)
                 with vm1:
